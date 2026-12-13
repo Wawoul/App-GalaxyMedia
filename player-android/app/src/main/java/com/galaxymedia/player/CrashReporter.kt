@@ -49,6 +49,23 @@ object CrashReporter {
         }
     }
 
+    /**
+     * Notes a problem the app survived (an item that could not be shown) the same way a crash is
+     * noted, so it reaches the portal's "Last crash" line - marked "[recovered]" so nobody reads it
+     * as the app having died. Without this, a failure the player handled would leave no trace at all.
+     */
+    fun recordHandled(context: Context, throwable: Throwable) {
+        val summary = buildString {
+            append("[recovered] ").append(throwable::class.java.simpleName)
+            throwable.message?.let { append(": ").append(it.take(200)) }
+            throwable.stackTrace.firstOrNull()?.let { append(" at ").append(it) }
+        }
+        store(context.applicationContext).edit()
+            .putString(KEY_AT, java.time.Instant.now().toString())
+            .putString(KEY_MESSAGE, summary.take(500))
+            .apply()
+    }
+
     /** Non-destructive read; call [clear] only after the report is confirmed delivered. */
     fun pending(context: Context): LastCrash? {
         val prefs = store(context)

@@ -160,6 +160,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(updateBadge)
         root.addView(cancelButton)
         setContentView(root)
+        enterImmersiveMode()
 
         when {
             prefs.serverUrl == null -> showServerSetup()
@@ -734,8 +735,40 @@ class MainActivity : AppCompatActivity() {
         Watchdog.markAlive(this)
     }
 
+    /**
+     * True full screen. The theme's windowFullscreen only hides the status bar; boxes running
+     * Android 7 draw an on-screen navigation bar (back / home / recents) along the bottom that stays
+     * unless the app asks for immersive mode - which is why content stopped short of the bottom edge.
+     * "Sticky" immersive keeps the bars away, and a swipe only brings them back briefly.
+     */
+    private fun enterImmersiveMode() {
+        val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        // Some boxes (and a USB mouse click) bring the bar back without telling the focus callback;
+        // hide it again a moment after it shows up.
+        @Suppress("DEPRECATION")
+        window.decorView.setOnSystemUiVisibilityChangeListener { flags ->
+            if (flags and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION == 0) {
+                window.decorView.removeCallbacks(reimmerse)
+                window.decorView.postDelayed(reimmerse, 1_500)
+            }
+        }
+    }
+
+    private val reimmerse = Runnable { enterImmersiveMode() }
+
+    // The bars are reset whenever the window loses and regains focus (a dialog, the install
+    // prompt, the TV's own menu), so they have to be hidden again each time.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersiveMode()
+    }
+
     override fun onResume() {
         super.onResume()
+        enterImmersiveMode()
         // Any path back to the foreground proves the app is alive, including ones
         // that skip both onCreate and onNewIntent.
         Watchdog.markAlive(this)

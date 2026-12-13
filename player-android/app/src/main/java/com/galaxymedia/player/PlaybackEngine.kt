@@ -52,6 +52,7 @@ private class ZonePlayer(
     private val onItemChanged: ((String?) -> Unit)?,
     private val onItemPlayed: ((String?) -> Unit)?,
 ) {
+    private val appContext: Context = context.applicationContext
     private val match = FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
     )
@@ -109,14 +110,26 @@ private class ZonePlayer(
                 // played" is proof-of-play, and a file ExoPlayer rejected must
                 // not be billed as a play.
                 onItemChanged?.invoke(label)
-                val played = when (item.type) {
-                    "video" -> playVideo(item)
-                    "image" -> showImage(item)
-                    "url" -> showUrl(item)
-                    else -> {
-                        delay(1_000)
-                        false
+                val played = try {
+                    when (item.type) {
+                        "video" -> playVideo(item)
+                        "image" -> showImage(item)
+                        "url" -> showUrl(item)
+                        else -> {
+                            delay(1_000)
+                            false
+                        }
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e // how the loop is meant to stop
+                } catch (e: Throwable) {
+                    // One item that cannot be shown on this device (an unsupported codec, a
+                    // missing class on an old Android, memory) must not end the whole player:
+                    // note it for the portal ("Last crash", marked as recovered), skip it,
+                    // and move on to the next item.
+                    runCatching { CrashReporter.recordHandled(appContext, e) }
+                    delay(ERROR_RETRY_MS)
+                    false
                 }
                 if (played) onItemPlayed?.invoke(label)
                 index++
@@ -138,31 +151,30 @@ private class ZonePlayer(
         // playlist loop swaps images every ~10s by default, and each unstopped
         // AnimatedImageDrawable keeps decoding in the background otherwise,
         // piling up native decoder/frame-buffer memory on a TV box.
-        (imageView.drawable as? android.graphics.drawable.AnimatedImageDrawable)?.stop()
+        // The animated-image classes do not exist before Android 9: touching them (even just to
+        // test "is this an animated image?") crashed the whole app on 7.x boxes, so they live in
+        // Api28 and are only reached behind this check.
+        if (android.os.Build.VERSION.SDK_INT >= 28) Api28.stop(imageView.drawable)
         val file = cache.fileFor(item)
         // ImageDecoder (API 28+) animates GIF/WebP; older TVs get the first frame.
         val shown = if (android.os.Build.VERSION.SDK_INT >= 28) {
             runCatching {
-                val drawable = withContext(Dispatchers.IO) {
-                    android.graphics.ImageDecoder.decodeDrawable(
-                        android.graphics.ImageDecoder.createSource(file),
-                    )
-                }
+                val drawable = withContext(Dispatchers.IO) { Api28.decode(file) }
                 // A rapid second "reload" cancels this loop mid-decode; without
                 // this the stale frame would still be pushed into a view the new
                 // loop has already taken over.
                 currentCoroutineContext().ensureActive()
                 imageView.setImageDrawable(drawable)
-                (drawable as? android.graphics.drawable.AnimatedImageDrawable)?.start()
+                Api28.start(drawable)
                 true
             }.getOrDefault(false)
         } else false
         if (!shown) {
             // Decode off the main thread: a large JPEG on a slow TV box otherwise
-            // blocks the UI long enough to risk an ANR.
-            val bitmap = withContext(Dispatchers.IO) {
-                runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
-            }
+            // blocks the UI long enough to risk an ANR. Decoded at roughly screen size: a phone
+            // photo is 12 megapixels (~48MB as a bitmap), which a 1-2GB TV box with a small
+            // per-app heap cannot hold - and nobody can see more detail than the screen has.
+            val bitmap = withContext(Dispatchers.IO) { decodeForScreen(file.absolutePath) }
             if (bitmap == null) {
                 // Undecodable file. Returning early here used to skip the delay
                 // below as well, so a zone whose only item is a corrupt image
@@ -182,6 +194,31 @@ private class ZonePlayer(
         exoPlayer.stop()
         delay(item.durationMs ?: DEFAULT_IMAGE_MS)
         return true
+    }
+
+    /**
+     * Decodes a picture no larger than about the screen, and never throws: a bitmap that is too big
+     * for this box's memory is retried at half the size rather than ending the app.
+     */
+    private fun decodeForScreen(path: String): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(path, bounds) }
+        val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        if (longest <= 0) return null // not an image this device can read
+        val metrics = appContext.resources.displayMetrics
+        val target = maxOf(metrics.widthPixels, metrics.heightPixels).coerceIn(1280, 2560)
+        var sample = 1
+        while (longest / (sample * 2) >= target) sample *= 2
+        repeat(3) {
+            try {
+                return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            } catch (e: OutOfMemoryError) {
+                sample *= 2
+            } catch (e: RuntimeException) {
+                return null
+            }
+        }
+        return null
     }
 
     /** @return true if the page/stream was shown, false if it could not play. */
