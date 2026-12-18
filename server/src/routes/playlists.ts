@@ -250,6 +250,63 @@ export function playlistRoutes(app: FastifyInstance): void {
     return reply.code(201).send(rows[0]);
   });
 
+  // Copy one screen's/group's whole schedule onto another (quick setup of
+  // identical TVs). "replace" clears the target's own slots first, otherwise
+  // the copies are added alongside whatever it already has.
+  app.post('/api/companies/:companyId/assignments/copy', async (req, reply) => {
+    const { companyId } = z.object({ companyId: z.string().uuid() }).parse(req.params);
+    if (!canAccessCompany(req.principal!, companyId, 'editor')) {
+      return reply.code(403).send({ error: 'forbidden' });
+    }
+    const side = z
+      .object({ screenId: z.string().uuid().nullish(), groupId: z.string().uuid().nullish() })
+      .refine((s) => Number(!!s.screenId) + Number(!!s.groupId) === 1, { message: 'exactly one of screenId/groupId' });
+    const body = z.object({ from: side, to: side, replace: z.boolean().default(false) }).parse(req.body);
+    if (
+      (body.from.screenId && body.from.screenId === body.to.screenId) ||
+      (body.from.groupId && body.from.groupId === body.to.groupId)
+    ) {
+      return reply.code(400).send({ error: 'same_target' });
+    }
+    for (const s of [body.from, body.to]) {
+      const { rowCount } = s.screenId
+        ? await query('SELECT 1 FROM screens WHERE id = $1 AND company_id = $2', [s.screenId, companyId])
+        : await query('SELECT 1 FROM screen_groups WHERE id = $1 AND company_id = $2', [s.groupId, companyId]);
+      if (!rowCount) return reply.code(400).send({ error: 'cross_company' });
+    }
+    const result = await withTransaction(async (client) => {
+      let removed = 0;
+      if (body.replace) {
+        const del = await client.query(
+          'DELETE FROM assignments WHERE company_id = $1 AND screen_id IS NOT DISTINCT FROM $2 AND group_id IS NOT DISTINCT FROM $3',
+          [companyId, body.to.screenId ?? null, body.to.groupId ?? null],
+        );
+        removed = del.rowCount ?? 0;
+      }
+      const ins = await client.query(
+        `INSERT INTO assignments
+           (company_id, playlist_id, layout_id, screen_id, group_id, priority, days_of_week,
+            start_time, end_time, start_date, end_date, week_interval, blackout)
+         SELECT company_id, playlist_id, layout_id, $4, $5, priority, days_of_week,
+                start_time, end_time, start_date, end_date, week_interval, blackout
+         FROM assignments
+         WHERE company_id = $1 AND screen_id IS NOT DISTINCT FROM $2 AND group_id IS NOT DISTINCT FROM $3`,
+        [companyId, body.from.screenId ?? null, body.from.groupId ?? null, body.to.screenId ?? null, body.to.groupId ?? null],
+      );
+      return { copied: ins.rowCount ?? 0, removed };
+    });
+    audit({
+      userId: req.principal!.id,
+      companyId,
+      action: 'assignment.copy',
+      entityId: (body.to.screenId ?? body.to.groupId)!,
+      ip: req.ip,
+      detail: { from: body.from, replace: body.replace, ...result },
+    });
+    notifyCompany(companyId, { type: 'sync' });
+    return reply.send(result);
+  });
+
   // Edit a slot in place (content and schedule; the target screen/group stays).
   app.patch('/api/assignments/:id', async (req, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(req.params);

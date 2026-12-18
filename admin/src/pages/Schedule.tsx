@@ -101,6 +101,7 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
   const [defaultPlaylist, setDefaultPlaylist] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
   const [arranging, setArranging] = useState(false);
+  const [copied, setCopied] = useState<string>(''); // target key whose schedule was copied
   // in-progress drag
   const dragRef = useRef<{ day: number; anchorMin: number; colTop: number } | null>(null);
   const [dragPreview, setDragPreview] = useState<{ day: number; startMin: number; endMin: number } | null>(null);
@@ -255,6 +256,39 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
     now,
   );
 
+  const nameOf = (key: string) => {
+    const t = key.slice(0, 1);
+    const id = key.slice(2);
+    return (t === 'g' ? groups.find((g) => g.id === id)?.name : screens.find((x) => x.id === id)?.name) ?? 'that screen';
+  };
+  const slotsOf = (key: string) =>
+    assignments.filter((a) => (key.startsWith('g:') ? a.group_id === key.slice(2) : a.screen_id === key.slice(2))).length;
+  const side = (key: string) => (key.startsWith('g:') ? { groupId: key.slice(2) } : { screenId: key.slice(2) });
+  const pasteSchedule = async (replace: boolean) => {
+    if (!copied || copied === target) return;
+    const existing = slotsOf(target);
+    if (replace && existing > 0) {
+      const ok = await ui.confirm({
+        title: `Replace the schedule of ${nameOf(target)}?`,
+        message: `Its ${existing} current slot${existing === 1 ? '' : 's'} will be removed and replaced by the ${slotsOf(copied)} from ${nameOf(copied)}.`,
+        confirmLabel: 'Replace',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setError('');
+    try {
+      const r = await api<{ copied: number; removed: number }>(`/api/companies/${company.id}/assignments/copy`, {
+        method: 'POST',
+        body: { from: side(copied), to: side(target), replace },
+      });
+      ui.toast(`Pasted ${r.copied} slot${r.copied === 1 ? '' : 's'} onto ${nameOf(target)}`, 'ok');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'failed');
+    }
+  };
+
   const setGroupSync = async (sync: boolean) => {
     if (!targetGroup) return;
     setError('');
@@ -332,6 +366,27 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
             onClick={() => nowLine.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })}>
             Jump to now
           </button>
+        </div>
+      )}
+
+      {target && (
+        <div className="panel row">
+          <button type="button" className="secondary" disabled={slotsOf(target) === 0}
+            title={slotsOf(target) === 0 ? 'Nothing to copy yet' : undefined}
+            onClick={() => { setCopied(target); ui.toast(`Copied the schedule of ${nameOf(target)}`, 'ok'); }}>
+            Copy this schedule
+          </button>
+          {copied && copied !== target && canEdit && (
+            <>
+              <span className="muted">
+                Copied from <strong>{nameOf(copied)}</strong> ({slotsOf(copied)} slot{slotsOf(copied) === 1 ? '' : 's'}):
+              </span>
+              <button type="button" onClick={() => void pasteSchedule(true)}>Paste here (replace)</button>
+              <button type="button" className="secondary" onClick={() => void pasteSchedule(false)}>Paste here (add)</button>
+              <button type="button" className="secondary" onClick={() => setCopied('')}>Clear</button>
+            </>
+          )}
+          {copied && copied !== target && !canEdit && <span className="muted">You can't paste with view-only access.</span>}
         </div>
       )}
 

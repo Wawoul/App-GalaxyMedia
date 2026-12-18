@@ -162,4 +162,41 @@ describeDb('content library routes', () => {
       expect((await call(alpha.token, 'GET', `/api/companies/${beta.companyId}/playlists`)).statusCode).toBe(403);
     });
   });
+  describe('copying a schedule between screens', () => {
+    const copy = (token: string, companyId: string, payload: unknown) =>
+      app.inject({ method: 'POST', url: `/api/companies/${companyId}/assignments/copy`, headers: auth(token), payload: payload as object });
+
+    it('copies every slot, can replace or add, and stays inside the company', async () => {
+      const p = await playlist(alpha.companyId, 'Copy me');
+      const mk = async (n: string) => (await query(`INSERT INTO screens (company_id, name) VALUES ($1, $2) RETURNING id`, [alpha.companyId, n])).rows[0]!.id as string;
+      const [src, dst, other] = [await mk('CopySrc'), await mk('CopyDst'), await mk('CopyOther')];
+      await query(`INSERT INTO assignments (company_id, playlist_id, screen_id, priority) VALUES ($1, $2, $3, 5)`, [alpha.companyId, p, src]);
+      await query(
+        `INSERT INTO assignments (company_id, playlist_id, screen_id, days_of_week, start_time, end_time, week_interval, start_date)
+         VALUES ($1, $2, $3, '{1,2}', '09:00', '17:00', 2, '2026-01-05')`,
+        [alpha.companyId, p, src],
+      );
+      await query(`INSERT INTO assignments (company_id, blackout, screen_id) VALUES ($1, true, $2)`, [alpha.companyId, dst]);
+      const count = async (id: string) => Number((await query('SELECT count(*) FROM assignments WHERE screen_id = $1', [id])).rows[0]!.count);
+
+      let res = await copy(alpha.token, alpha.companyId, { from: { screenId: src }, to: { screenId: dst }, replace: false });
+      expect(JSON.parse(res.body)).toEqual({ copied: 2, removed: 0 });
+      expect(await count(dst)).toBe(3);
+
+      res = await copy(alpha.token, alpha.companyId, { from: { screenId: src }, to: { screenId: dst }, replace: true });
+      expect(JSON.parse(res.body)).toEqual({ copied: 2, removed: 3 });
+      expect(await count(dst)).toBe(2);
+      const timed = (await query(`SELECT days_of_week, start_time, week_interval, start_date::text AS sd FROM assignments WHERE screen_id = $1 AND start_time IS NOT NULL`, [dst])).rows[0]!;
+      expect(timed.days_of_week).toEqual([1, 2]);
+      expect(timed.week_interval).toBe(2);
+      expect(timed.sd).toBe('2026-01-05');
+      expect(await count(src)).toBe(2); // source untouched
+
+      expect((await copy(alpha.token, alpha.companyId, { from: { screenId: src }, to: { screenId: src } })).statusCode).toBe(400);
+      expect(await count(other)).toBe(0);
+      // another company can neither read nor write this one's screens
+      expect((await copy(beta.token, alpha.companyId, { from: { screenId: src }, to: { screenId: dst } })).statusCode).toBe(403);
+      expect((await copy(beta.token, beta.companyId, { from: { screenId: src }, to: { screenId: dst } })).statusCode).toBe(400);
+    });
+  });
 });
