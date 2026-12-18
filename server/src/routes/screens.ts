@@ -15,7 +15,7 @@ import { canAccessCompany, visibleCompanies } from '../lib/permissions.js';
 import { requireUser } from '../plugins/auth.js';
 import { signDeviceToken } from '../lib/tokens.js';
 import { getApkRelease } from './system.js';
-import { notifyScreen } from '../ws.js';
+import { notifyCompany, notifyScreen } from '../ws.js';
 
 /**
  * Latest support screenshot. Registered OUTSIDE screenRoutes' requireUser scope:
@@ -108,7 +108,9 @@ export function screenRoutes(app: FastifyInstance): void {
       return reply.code(403).send({ error: 'forbidden' });
     }
     const { rows } = await query(
-      `SELECT g.*, (SELECT count(*) FROM screen_group_members m WHERE m.group_id = g.id)::int AS screen_count
+      `SELECT g.*, (SELECT count(*) FROM screen_group_members m WHERE m.group_id = g.id)::int AS screen_count,
+              (SELECT coalesce(json_agg(json_build_object('screen_id', m.screen_id, 'x', m.x, 'y', m.y, 'w', m.w, 'h', m.h)), '[]'::json)
+               FROM screen_group_members m WHERE m.group_id = g.id AND m.x IS NOT NULL) AS arrangement
        FROM screen_groups g WHERE g.company_id = $1 ORDER BY g.name`,
       [companyId],
     );
@@ -130,6 +132,65 @@ export function screenRoutes(app: FastifyInstance): void {
     );
     audit({ userId: req.principal!.id, companyId, action: 'group.create', entityId: rows[0]!.id as string, ip: req.ip });
     return reply.code(201).send(rows[0]);
+  });
+
+  // Synchronised playback for a group (see routes/sync.ts).
+  app.patch('/api/groups/:id', async (req, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { sync } = z.object({ sync: z.boolean() }).parse(req.body);
+    const { rows } = await query<{ company_id: string }>('SELECT company_id FROM screen_groups WHERE id = $1', [id]);
+    if (!rows[0]) return reply.code(404).send({ error: 'not_found' });
+    if (!canAccessCompany(req.principal!, rows[0].company_id, 'editor')) {
+      return reply.code(403).send({ error: 'forbidden' });
+    }
+    await query('UPDATE screen_groups SET sync = $2 WHERE id = $1', [id, sync]);
+    audit({ userId: req.principal!.id, companyId: rows[0].company_id, action: 'group.update', entityId: id, ip: req.ip });
+    notifyCompany(rows[0].company_id, { type: 'sync' });
+    return reply.send({ ok: true });
+  });
+
+  // Where each screen sits on a video wall. Replaces the whole arrangement: screens not listed are
+  // unplaced. Only screens that are members of the group can be placed.
+  app.put('/api/groups/:id/arrangement', async (req, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { screens } = z
+      .object({
+        screens: z
+          .array(
+            z.object({
+              screenId: z.string().uuid(),
+              x: z.number().min(0).max(1000),
+              y: z.number().min(0).max(1000),
+              w: z.number().min(0.01).max(1000),
+              h: z.number().min(0.01).max(1000),
+            }),
+          )
+          .max(64),
+      })
+      .parse(req.body);
+    const { rows } = await query<{ company_id: string }>('SELECT company_id FROM screen_groups WHERE id = $1', [id]);
+    if (!rows[0]) return reply.code(404).send({ error: 'not_found' });
+    if (!canAccessCompany(req.principal!, rows[0].company_id, 'editor')) {
+      return reply.code(403).send({ error: 'forbidden' });
+    }
+    if (new Set(screens.map((s) => s.screenId)).size !== screens.length) {
+      return reply.code(400).send({ error: 'duplicate_screen' });
+    }
+    const ok = await withTransaction(async (tx) => {
+      await tx.query('UPDATE screen_group_members SET x = NULL, y = NULL, w = NULL, h = NULL WHERE group_id = $1', [id]);
+      for (const s of screens) {
+        const { rowCount } = await tx.query(
+          'UPDATE screen_group_members SET x = $3, y = $4, w = $5, h = $6 WHERE group_id = $1 AND screen_id = $2',
+          [id, s.screenId, s.x, s.y, s.w, s.h],
+        );
+        if (!rowCount) throw new Error('not_member'); // rolls the whole change back
+      }
+      return true;
+    }).catch((err) => { if ((err as Error).message === 'not_member') return false; throw err; });
+    if (!ok) return reply.code(400).send({ error: 'screen_not_in_group' });
+    audit({ userId: req.principal!.id, companyId: rows[0].company_id, action: 'group.arrange', entityId: id, ip: req.ip });
+    notifyCompany(rows[0].company_id, { type: 'sync' });
+    return reply.send({ ok: true });
   });
 
   app.delete('/api/groups/:id', async (req, reply) => {

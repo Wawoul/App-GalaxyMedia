@@ -18,6 +18,7 @@ import { designRoutes } from './routes/designs.js';
 import { deviceRoutes } from './routes/device.js';
 import { layoutRoutes } from './routes/layouts.js';
 import { liveRoutes } from './routes/live.js';
+import { syncRoutes } from './routes/sync.js';
 import { mediaRoutes } from './routes/media.js';
 import { playlistRoutes } from './routes/playlists.js';
 import { reportRoutes } from './routes/reports.js';
@@ -107,6 +108,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   chunkedUploadRoutes(app);
   designRoutes(app);
   liveRoutes(app); // public (signed link), deliberately outside the login scope
+  syncRoutes(app); // public: only the server's clock
   deviceRoutes(app);
   screenshotRoute(app); // token-in-query auth; must stay outside screenRoutes' requireUser scope
 

@@ -16,6 +16,7 @@ import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,12 +39,17 @@ private const val ERROR_RETRY_MS = 5_000L
 // signage clip, but finite: without it a decoder that stalls without raising an
 // error strands the screen on one frame indefinitely.
 private const val MAX_VIDEO_MS = 30 * 60_000L
+private const val STALL_CHECK_MS = 5_000L
+private const val STALL_CHECKS = 12 // a minute without moving = stuck
+private const val SEEK_COOLDOWN_MS = 3_000L
+private const val SEEK_SETTLE_MS = 1_000L
 
 /**
  * One rectangular region playing its own playlist loop (images, videos, URLs).
  * A fullscreen playlist is just a single zone covering the whole root.
  */
 @SuppressLint("SetJavaScriptEnabled")
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class) // PlayerView.setKeepContentOnPlayerReset
 private class ZonePlayer(
     context: Context,
     val container: FrameLayout,
@@ -70,6 +76,7 @@ private class ZonePlayer(
         layoutParams = match
         useController = false
         player = exoPlayer
+        setKeepContentOnPlayerReset(true) // hold the last frame between files instead of going black
         visibility = View.GONE
     }
     // URL items: JS on (dashboards need it), everything else off (SPEC §8).
@@ -91,13 +98,21 @@ private class ZonePlayer(
     }
 
     /** Starts the loop; returns false when there is nothing playable. */
-    fun play(playlist: ManifestPlaylist?): Boolean {
+    fun play(playlist: ManifestPlaylist?, sync: SyncInfo? = null): Boolean {
         loop?.cancel()
+        resetPlayer()
         val items = playlist?.items?.filter { it.type == "url" || cache.isCached(it) } ?: emptyList()
         if (items.isEmpty()) {
             onItemChanged?.invoke(null)
             hideAll()
             return false
+        }
+        // In a synchronised group only pictures and videos take part: a web page has no timeline.
+        val timeline = items.filter { it.type == "video" || it.type == "image" }
+        if (sync != null && timeline.isNotEmpty()) {
+            sync.wall?.let { applyWall(it) }
+            loop = scope.launch { runSynced(timeline, sync) }
+            return true
         }
         loop = scope.launch {
             var index = 0
@@ -112,7 +127,8 @@ private class ZonePlayer(
                 onItemChanged?.invoke(label)
                 val played = try {
                     when (item.type) {
-                        "video" -> playVideo(item)
+                        // A lone video is repeated by the player itself, so there is no gap at all.
+                        "video" -> if (items.size == 1 && item.durationMs == null) loopVideo(item, label) else playVideo(item)
                         "image" -> showImage(item)
                         "url" -> showUrl(item)
                         else -> {
@@ -138,6 +154,32 @@ private class ZonePlayer(
         return true
     }
 
+    /**
+     * Video wall: show only [wall] (this screen's part) of the picture. The picture is stretched over
+     * the panel first, then the views are scaled up from the top-left corner and shifted, so the other
+     * screens' parts fall outside and are clipped. For a good result the video should be the shape of
+     * the whole wall; any other shape is stretched to fit it.
+     */
+    private fun applyWall(wall: WallRect) {
+        playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+        imageView.scaleType = ImageView.ScaleType.FIT_XY
+        container.clipChildren = true
+        fun place() {
+            if (container.width <= 0) return
+            val p = WallMath.place(wall, container.width.toFloat(), container.height.toFloat())
+            for (view in listOf<View>(playerView, imageView)) {
+                view.pivotX = 0f
+                view.pivotY = 0f
+                view.scaleX = p.scaleX
+                view.scaleY = p.scaleY
+                view.translationX = p.shiftX
+                view.translationY = p.shiftY
+            }
+        }
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> place() }
+        place()
+    }
+
     private fun hideAll() {
         imageView.visibility = View.GONE
         playerView.visibility = View.GONE
@@ -145,8 +187,162 @@ private class ZonePlayer(
         exoPlayer.stop()
     }
 
+    /** Undo whatever the previous loop set on the shared video player. */
+    private fun resetPlayer() {
+        exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+        exoPlayer.setPlaybackSpeed(1f)
+    }
+
+    private fun showVideoSurface(item: ManifestItem) {
+        playerView.visibility = View.VISIBLE
+        imageView.visibility = View.GONE
+        webView.visibility = View.GONE
+        exoPlayer.volume = if (item.muted) 0f else 1f
+    }
+
+    /**
+     * One video, repeated by ExoPlayer itself: the decoder is never torn down, so the loop has no
+     * black frame or pause. Each time round still counts as a play. Returns (false) only if the
+     * file fails, so the outer loop can retry it.
+     */
+    private suspend fun loopVideo(item: ManifestItem, label: String?): Boolean {
+        showVideoSurface(item)
+        exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
+        exoPlayer.setMediaItem(MediaItem.fromUri(cache.fileFor(item).toURI().toString()))
+        exoPlayer.prepare()
+        exoPlayer.play()
+        val listener = object : Player.Listener {
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) onItemPlayed?.invoke(label)
+            }
+        }
+        exoPlayer.addListener(listener)
+        try {
+            // Ends only on an error, or if the position stops moving (a decoder can wedge silently).
+            var last = -1L
+            var stuck = 0
+            while (exoPlayer.playerError == null && stuck < STALL_CHECKS) {
+                delay(STALL_CHECK_MS)
+                val at = exoPlayer.currentPosition
+                stuck = if (at == last) stuck + 1 else 0
+                last = at
+            }
+        } finally {
+            exoPlayer.removeListener(listener)
+        }
+        resetPlayer()
+        exoPlayer.stop()
+        delay(ERROR_RETRY_MS)
+        return false
+    }
+
+    /** How long an item lasts on the shared timeline. */
+    private suspend fun timelineMs(item: ManifestItem): Long {
+        item.durationMs?.let { return it }
+        if (item.type != "video") return DEFAULT_IMAGE_MS
+        return withContext(Dispatchers.IO) {
+            val retriever = android.media.MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(cache.fileFor(item).absolutePath)
+                retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            } catch (e: RuntimeException) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } ?: DEFAULT_IMAGE_MS
+    }
+
+    /**
+     * Synchronised playback: look up where the group should be on the server's clock, show that,
+     * and keep a video on time by playing a few percent fast or slow (jumping only if far out).
+     */
+    private suspend fun runSynced(items: List<ManifestItem>, sync: SyncInfo) {
+        val durations = items.map { timelineMs(it).coerceAtLeast(1_000) }
+        val loopMs = sync.loopMs?.takeIf { it > 0 } ?: durations.sum()
+        var shown = -1
+        var cycle = -1L
+        var label: String? = null
+        var ok = false // whether what is on screen actually played (for proof-of-play)
+        // A jump takes a slow box a while to complete, so it lands behind. `lead` learns by how
+        // much and aims that far ahead; without it a slow box would jump again and again.
+        var lead = 0L
+        var jumpedAt = 0L
+        var settling = false
+        fun jump(offsetMs: Long, lengthMs: Long) {
+            exoPlayer.seekTo((offsetMs + lead) % lengthMs.coerceAtLeast(1))
+            jumpedAt = SystemClock.elapsedRealtime()
+            settling = true
+        }
+        while (true) {
+            try {
+                val slot = SyncMath.slotAt(ServerClock.now(), durations, loopMs)
+                val item = items[slot.index]
+                val length = durations[slot.index]
+                val newPass = slot.cycle != cycle
+                if (slot.index != shown || (newPass && item.type != "video")) {
+                    if (label != null && ok) onItemPlayed?.invoke(label)
+                    label = item.name ?: item.mediaId
+                    onItemChanged?.invoke(label)
+                    shown = slot.index
+                    cycle = slot.cycle
+                    if (item.type == "video") {
+                        showVideoSurface(item)
+                        // Alone on the timeline it repeats in place, so the wrap is seamless.
+                        exoPlayer.repeatMode = if (items.size == 1) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                        exoPlayer.setPlaybackSpeed(1f)
+                        exoPlayer.setMediaItem(MediaItem.fromUri(cache.fileFor(item).toURI().toString()))
+                        exoPlayer.prepare()
+                        jump(slot.offsetMs, length)
+                        exoPlayer.play()
+                        ok = true
+                    } else {
+                        ok = showImage(item, hold = false)
+                    }
+                } else if (item.type == "video") {
+                    if (newPass) {
+                        cycle = slot.cycle
+                        if (ok) onItemPlayed?.invoke(label)
+                    }
+                    val videoMs = exoPlayer.duration.takeIf { it > 0 } ?: length
+                    val now = SystemClock.elapsedRealtime()
+                    if (exoPlayer.playerError != null) {
+                        ok = false
+                        delay(ERROR_RETRY_MS)
+                        shown = -1 // load it again
+                    } else if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                        if (slot.offsetMs < videoMs - SyncMath.SEEK_BEYOND_MS) jump(slot.offsetMs, videoMs)
+                    } else if (exoPlayer.playbackState == Player.STATE_READY) {
+                        val drift = SyncMath.wrap(slot.offsetMs - exoPlayer.currentPosition, videoMs)
+                        if (!settling || now - jumpedAt >= SEEK_SETTLE_MS) {
+                            if (settling) lead = SyncMath.nextLead(lead, drift)
+                            settling = false
+                            when (val fix = SyncMath.correct(drift, videoMs)) {
+                                is SyncMath.Correction.Seek ->
+                                    if (now - jumpedAt >= SEEK_COOLDOWN_MS) jump(slot.offsetMs, videoMs)
+                                is SyncMath.Correction.Speed -> exoPlayer.setPlaybackSpeed(fix.rate)
+                            }
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // As in the ordinary loop: one bad item must not end the whole player.
+                runCatching { CrashReporter.recordHandled(appContext, e) }
+                ok = false
+                delay(ERROR_RETRY_MS)
+            }
+            delay(200)
+        }
+    }
+
     /** @return true if the image was decoded and shown, false if the file is unusable. */
-    private suspend fun showImage(item: ManifestItem): Boolean {
+    private suspend fun showImage(item: ManifestItem, hold: Boolean = true): Boolean {
         // Stop the previous frame's animated GIF/WebP before swapping - the
         // playlist loop swaps images every ~10s by default, and each unstopped
         // AnimatedImageDrawable keeps decoding in the background otherwise,
@@ -192,7 +388,7 @@ private class ZonePlayer(
         playerView.visibility = View.GONE
         webView.visibility = View.GONE
         exoPlayer.stop()
-        delay(item.durationMs ?: DEFAULT_IMAGE_MS)
+        if (hold) delay(item.durationMs ?: DEFAULT_IMAGE_MS)
         return true
     }
 
@@ -323,7 +519,9 @@ private class ZonePlayer(
         } else {
             awaitPlaybackEnd()
         }
-        exoPlayer.stop()
+        // Deliberately not stopped after a good play: stopping releases the decoder and blanks the
+        // screen until the next file starts. The next item replaces it (or stops it) itself.
+        if (!ok) exoPlayer.stop()
         // A file ExoPlayer can't decode fails instantly. Without this floor, a
         // zone whose only item is corrupt re-enters the loop immediately and
         // pegs a CPU core while emitting hundreds of play records a second.
@@ -429,7 +627,7 @@ class PlaybackEngine(
     }
 
     /** Fullscreen playlist; returns false when there is nothing playable. */
-    fun play(playlist: ManifestPlaylist?): Boolean {
+    fun play(playlist: ManifestPlaylist?, sync: SyncInfo? = null): Boolean {
         clear()
         if (playlist == null) {
             onItemChanged(null)
@@ -437,7 +635,7 @@ class PlaybackEngine(
         }
         val zone = ZonePlayer(context, addZoneContainer(0.0, 0.0, 1.0, 1.0), cache, scope, onItemChanged, onItemPlayed)
         zonePlayers.add(zone)
-        val playing = zone.play(playlist)
+        val playing = zone.play(playlist, sync)
         if (!playing) clear()
         return playing
     }

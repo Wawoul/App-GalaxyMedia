@@ -19,6 +19,10 @@ export interface Company {
 }
 
 export interface Group {
+  /** Screens in this group play in step with each other. */
+  sync?: boolean;
+  /** Where each screen sits on a video wall; empty when not arranged. */
+  arrangement?: { screen_id: string; x: number; y: number; w: number; h: number }[];
   id: string;
   company_id: string;
   name: string;

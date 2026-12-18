@@ -110,10 +110,19 @@ data class ScheduleEntry(
     val playlist: ManifestPlaylist? = null,
 )
 
+/** [loopMs] is the shared loop length for the group; null = use this playlist's own length. */
+@Serializable
+data class SyncInfo(val loopMs: Long? = null, val wall: WallRect? = null)
+
+/** This screen's part of a video wall, as fractions (0..1) of the whole wall's width and height. */
+@Serializable
+data class WallRect(val x: Double, val y: Double, val w: Double, val h: Double)
+
 @Serializable
 data class Manifest(
     val screen: ManifestScreen,
     val schedules: List<ScheduleEntry> = emptyList(),
     val playlist: ManifestPlaylist? = null, // legacy: server-resolved "active now"
+    val sync: SyncInfo? = null, // set when this screen's group plays in step
     val generatedAt: String,
 )

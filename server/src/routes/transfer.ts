@@ -21,7 +21,7 @@ const EXPORT_VERSION = 1;
 
 const importSchema = z.object({
   galaxyMediaExport: z.literal(EXPORT_VERSION),
-  groups: z.array(z.object({ name: z.string().min(1).max(200), timezone: timezoneSchema })).max(200),
+  groups: z.array(z.object({ name: z.string().min(1).max(200), timezone: timezoneSchema, sync: z.boolean().default(false) })).max(200),
   playlists: z
     .array(
       z.object({
@@ -123,7 +123,7 @@ export function transferRoutes(app: FastifyInstance): void {
 
     const [company, groups, playlists, items, layouts, assignments] = await Promise.all([
       query<{ name: string }>('SELECT name FROM companies WHERE id = $1', [companyId]),
-      query('SELECT name, timezone FROM screen_groups WHERE company_id = $1 ORDER BY name', [companyId]),
+      query('SELECT name, timezone, sync FROM screen_groups WHERE company_id = $1 ORDER BY name', [companyId]),
       query<{ id: string; name: string }>('SELECT id, name FROM playlists WHERE company_id = $1 ORDER BY name', [companyId]),
       query<{
         playlist_id: string;
@@ -259,8 +259,8 @@ export function transferRoutes(app: FastifyInstance): void {
       for (const g of doc.groups) {
         if (groupIds.has(g.name)) continue;
         const { rows } = await tx.query<{ id: string }>(
-          'INSERT INTO screen_groups (company_id, name, timezone) VALUES ($1, $2, $3) RETURNING id',
-          [companyId, g.name, g.timezone],
+          'INSERT INTO screen_groups (company_id, name, timezone, sync) VALUES ($1, $2, $3, $4) RETURNING id',
+          [companyId, g.name, g.timezone, g.sync],
         );
         groupIds.set(g.name, rows[0]!.id);
         summary.groups++;

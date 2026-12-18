@@ -2,10 +2,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useUi } from '../components/ui';
 import { api } from '../api';
 import type { Assignment, Company, Group, Layout, Playlist, Screen } from '../types';
+import { activeNow, nowIn, type LocalNow } from './scheduleNow';
+import { WallArranger } from './WallArranger';
 
 const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Mon…Sun
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const PX_PER_HOUR = 30;
+
+/** The current time, refreshed often enough that the "now" line never lags a visible amount. */
+function useNow(timeZone: string): LocalNow {
+  const [at, setAt] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setAt(new Date()), 20_000);
+    return () => clearInterval(t);
+  }, []);
+  return nowIn(timeZone, at);
+}
 const SNAP_MIN = 30;
 
 const BLACKOUT = 'blackout'; // pseudo-playlist value for "Black Screen"
@@ -88,6 +100,7 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
   const [error, setError] = useState('');
   const [defaultPlaylist, setDefaultPlaylist] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [arranging, setArranging] = useState(false);
   // in-progress drag
   const dragRef = useRef<{ day: number; anchorMin: number; colTop: number } | null>(null);
   const [dragPreview, setDragPreview] = useState<{ day: number; startMin: number; endMin: number } | null>(null);
@@ -123,6 +136,9 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
       ? groups.find((g) => g.id === targetId)?.timezone
       : screens.find((s) => s.id === targetId)?.timezone;
   const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const now = useNow(targetTimezone ?? browserTimezone);
+  const nowLine = useRef<HTMLDivElement>(null);
+  const targetGroup = targetType === 'g' ? groups.find((g) => g.id === targetId) : undefined;
   const forTarget = assignments.filter((a) =>
     targetType === 'g' ? a.group_id === targetId : a.screen_id === targetId,
   );
@@ -232,6 +248,24 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
     return blocks;
   };
 
+  // What the TV would be showing now. A screen also gets its groups' slots.
+  const groupIds = targetType === 's' ? (screens.find((s) => s.id === targetId)?.group_ids ?? []) : [];
+  const onNow = activeNow(
+    [...forTarget, ...assignments.filter((a) => a.group_id && groupIds.includes(a.group_id))],
+    now,
+  );
+
+  const setGroupSync = async (sync: boolean) => {
+    if (!targetGroup) return;
+    setError('');
+    try {
+      await api(`/api/groups/${targetGroup.id}`, { method: 'PATCH', body: { sync } });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'failed');
+    }
+  };
+
   return (
     <>
       <h2>Schedule</h2>
@@ -262,6 +296,44 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
       )}
 
       {error && <div className="error">{error}</div>}
+
+      {targetGroup && (
+        <div className="panel row">
+          <label className="row" style={{ gap: 8 }}>
+            <input type="checkbox" checked={!!targetGroup.sync} disabled={!canEdit}
+              onChange={(e) => void setGroupSync(e.target.checked)} />
+            <strong>Synchronised playback</strong>
+          </label>
+          <span className="muted">
+            Screens in this group play in step, each its own playlist. Use clips of the same length
+            (otherwise all are trimmed to the shortest). Needs player 1.5.1 or newer.
+          </span>
+          {canEdit && (
+            <button type="button" className="secondary" onClick={() => setArranging((v) => !v)}>
+              {targetGroup.arrangement?.length ? 'Video wall: arranged' : 'Arrange as a video wall…'}
+            </button>
+          )}
+        </div>
+      )}
+      {targetGroup && arranging && (
+        <WallArranger group={targetGroup} screens={screens} onClose={() => setArranging(false)} onSaved={load} />
+      )}
+
+      {target && (
+        <div className="row" style={{ marginBottom: 10 }}>
+          <span className="cal-now-dot" />
+          <span>
+            <strong>{now.label}</strong>
+            <span className="muted">
+              {onNow ? ` - scheduled now: ${onNow.playlist_name}` : ' - nothing scheduled right now'}
+            </span>
+          </span>
+          <button type="button" className="secondary"
+            onClick={() => nowLine.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })}>
+            Jump to now
+          </button>
+        </div>
+      )}
 
       {target && (
         <>
@@ -318,8 +390,12 @@ export function Schedule({ company, canEdit }: { company: Company; canEdit: bool
               </div>
               {DAY_ORDER.map((day) => (
                 <div key={day} className="cal-day">
-                  <div className="cal-head">{DAY_NAMES[day]}</div>
+                  <div className={`cal-head${day === now.day ? ' cal-head-today' : ''}`}>{DAY_NAMES[day]}</div>
                   <div className="cal-col" style={{ height: 24 * PX_PER_HOUR }} onMouseDown={onColMouseDown(day)}>
+                    {day === now.day && (
+                      <div ref={nowLine} className="cal-now" style={{ top: (now.minutes / 60) * PX_PER_HOUR }}
+                        title={`Now: ${now.label}`} />
+                    )}
                     {Array.from({ length: 24 }, (_, h) => (
                       <div key={h} className="cal-hour-line" style={{ top: h * PX_PER_HOUR }} />
                     ))}

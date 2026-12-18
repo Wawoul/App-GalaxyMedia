@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
@@ -34,6 +35,7 @@ private const val ALIVE_MARK_INTERVAL_MS = 60_000L
 // (a pass is ~45s), so stop vouching for it and let the watchdog act.
 private const val LOOP_STALL_MS = 10 * 60_000L
 private const val POLL_FALLBACK_MS = 60_000L
+private const val CLOCK_REFRESH_MS = 5 * 60_000L
 private const val CONNECT_RETRY_DELAY_MS = 10_000L
 private const val CONNECT_RETRY_SLOW_MS = 60_000L // background cadence after the fast attempts are exhausted
 private const val MAX_CONNECT_ATTEMPTS = 5 // fast retries before dropping to the slow background cadence
@@ -56,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private var syncJob: Job? = null
     private var aliveJob: Job? = null
     private var scheduleJob: Job? = null
+    private var clockJob: Job? = null
     private var pairingJob: Job? = null
     // Bumped on every connectWebSocket() call; a scheduled reconnect checks
     // this before firing so a stale attempt from a destroyed/superseded
@@ -392,7 +395,7 @@ class MainActivity : AppCompatActivity() {
                 "${z.key}=${z.playlist?.items?.joinToString("|") { "${it.id}:${it.durationMs}" }}#${playable(z.playlist)}"
             }}"
             else -> playlist?.let { p ->
-                "${p.id}:${p.items.joinToString("|") { "${it.id}:${it.durationMs}" }}#${playable(p)}"
+                "${p.id}:${p.items.joinToString("|") { "${it.id}:${it.durationMs}" }}#${playable(p)}~${manifest?.sync}"
             }
         }
         if (key == activePlaylistId && (isPlaying || blackout)) return // no change
@@ -408,7 +411,7 @@ class MainActivity : AppCompatActivity() {
                 statusView.visibility = View.GONE
             }
             layout != null -> setPlaying(engine.playLayout(layout))
-            else -> setPlaying(engine.play(playlist))
+            else -> setPlaying(engine.play(playlist, manifest?.sync))
         }
     }
 
@@ -424,6 +427,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
         connectWebSocket()
+        // Keep the server clock measured while this screen is part of a synchronised group.
+        clockJob?.cancel()
+        clockJob = lifecycleScope.launch {
+            var measuredAt: Long? = null // not 0: just after boot that would look recent
+            while (true) {
+                val inSync = api.cachedManifest()?.sync != null
+                val due = measuredAt?.let { SystemClock.elapsedRealtime() - it > CLOCK_REFRESH_MS } ?: true
+                if (inSync && due && withContext(Dispatchers.IO) { ServerClock.refresh { api.serverTime() } }) {
+                    measuredAt = SystemClock.elapsedRealtime()
+                }
+                delay(5_000)
+            }
+        }
         syncJob?.cancel()
         syncJob = lifecycleScope.launch {
             var lastSync = 0L
@@ -617,6 +633,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // A server restarting closes the socket politely, which is not a "failure": without
+            // this the screen never reconnected, and push commands stopped until it rebooted.
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                if (generation != wsGeneration) return
+                root.postDelayed({ if (generation == wsGeneration) connectWebSocket() }, WS_RECONNECT_BASE_MS)
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
                 // Stale callback from a superseded connection (recreate(), or a
                 // newer connectWebSocket() already replaced this one) - drop it.
@@ -711,6 +735,7 @@ class MainActivity : AppCompatActivity() {
     private fun onUnpaired() {
         syncJob?.cancel()
         scheduleJob?.cancel()
+        clockJob?.cancel()
         webSocket?.cancel()
         engine.stop()
         cache.clear()

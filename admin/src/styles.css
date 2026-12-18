@@ -350,6 +350,15 @@ tbody tr:last-child td { border-bottom: 0; }
 .cal-head { height: 28px; display: grid; place-items: center; font-size: 13px; color: var(--text-muted); }
 .cal-hour-label { font-size: 11px; color: var(--text-muted); text-align: right; padding-right: 6px; transform: translateY(-6px); }
 .cal-col { position: relative; cursor: crosshair; }
+.wall-canvas { position: relative; margin: 10px 0; border: 1px dashed var(--border, #c9cfdb); border-radius: 8px; overflow: auto; background: repeating-linear-gradient(0deg, transparent 0 29px, rgba(128,128,128,.12) 29px 30px), repeating-linear-gradient(90deg, transparent 0 29px, rgba(128,128,128,.12) 29px 30px); }
+.wall-box { position: absolute; box-sizing: border-box; display: flex; align-items: center; justify-content: center; border: 2px solid #4f46e5; border-radius: 6px; background: rgba(79,70,229,.16); cursor: grab; user-select: none; font-weight: 600; text-align: center; padding: 4px; }
+.wall-box:active { cursor: grabbing; }
+.wall-turn { position: absolute; top: 2px; right: 2px; padding: 0 6px; line-height: 1.4; font-size: 14px; }
+.cal-head-today { color: var(--bad); font-weight: 700; }
+/* the current time: above the slot blocks, but never in the way of clicking or dragging them */
+.cal-now { position: absolute; left: 0; right: 0; height: 2px; margin-top: -1px; background: var(--bad); z-index: 4; pointer-events: none; }
+.cal-now::before { content: ''; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+.cal-now-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); flex: none; }
 .cal-hour-line { position: absolute; left: 0; right: 0; border-top: 1px solid var(--border); opacity: 0.5; }
 .cal-block {
   position: absolute; left: 2px; right: 2px; border-radius: 5px; padding: 2px 6px;

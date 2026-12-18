@@ -97,6 +97,14 @@ class ApiClient(private val prefs: Prefs) {
         }
     }
 
+    /** The server's clock in epoch milliseconds, for synchronised playback. Blocking. */
+    fun serverTime(): Long? {
+        val request = Request.Builder().url("${base()}/api/device/time").build()
+        return http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) null else response.body?.string()?.trim()?.toLongOrNull()
+        }
+    }
+
     fun cachedManifest(): Manifest? =
         prefs.cachedManifest?.let { runCatching { json.decodeFromString<Manifest>(it) }.getOrNull() }
 

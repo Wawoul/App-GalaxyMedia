@@ -9,6 +9,7 @@ import { generatePairingCode, signDownload, stableExpiry, verifyDownload } from 
 import { heartbeatSchema } from '../lib/heartbeat.js';
 import { isStoredItemUrlAllowed } from '../lib/urls.js';
 import { effectiveTimezone } from '../lib/effectiveTimezone.js';
+import { syncForScreen } from './sync.js';
 import { LAYOUT_PRESETS } from '../lib/presets.js';
 import { nowInTimezone, resolveActive, type ScheduleEntry } from '../lib/schedule.js';
 import { verifyToken } from '../lib/tokens.js';
@@ -136,6 +137,7 @@ export function deviceRoutes(app: FastifyInstance): void {
         [screenId],
       );
       const screen = screenRows[0]!;
+      // (screens in a synchronised group also get `sync` below - see routes/sync.ts)
       // The screen's own zone, else its group's (the Schedule page promises that), else
       // London - the same rule the dashboard and reports use. Junk values are skipped.
       const { rows: groupRows } = await query<{ name: string; timezone: string | null }>(
@@ -338,6 +340,11 @@ export function deviceRoutes(app: FastifyInstance): void {
         },
         schedules,
         playlist: legacyPlaylistId ? playlists.get(legacyPlaylistId) : null,
+        // Never at the cost of the manifest itself: without it a screen stops getting updates.
+        sync: await syncForScreen(screenId).catch((err) => {
+          req.log.warn({ err }, 'sync loop length failed');
+          return null;
+        }),
         generatedAt: new Date().toISOString(),
       });
     });
